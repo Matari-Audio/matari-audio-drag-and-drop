@@ -6,4 +6,4 @@
 
 - [ ] One concern per PR
 - [ ] Tests added or updated where behavior changed
-- [ ] `bun run check` / `bun run build` pass locally
+- [ ] `cargo fmt --check`, `cargo clippy --all-targets`, and `cargo test` pass locally
