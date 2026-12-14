@@ -1,8 +1,9 @@
+use std::ffi::{CStr, c_void};
 use std::mem::{ManuallyDrop, size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{
@@ -12,8 +13,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
-    HGDIOBJ, SelectObject,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+    GetDeviceCaps, HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
+    MonitorFromWindow, ReleaseDC, SelectObject,
 };
 use windows::Win32::System::Com::{
     DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
@@ -26,10 +28,7 @@ use windows::Win32::System::Ole::{
     IDropSource_Impl, OleDuplicateData, OleInitialize, OleUninitialize,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, GetDpiForWindow,
-    SetThreadDpiAwarenessContext,
-};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE};
 use windows::Win32::UI::Shell::{
     CFSTR_FILENAMEW, CFSTR_PREFERREDDROPEFFECT, DROPFILES, SHCreateStdEnumFmtEtc,
 };
@@ -206,8 +205,7 @@ impl SourceDragImage {
                 hotspot: [0, 0],
             }),
         };
-        // SAFETY: Query our own live, per-monitor-aware window.
-        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = dpi_for_window(hwnd);
         if dpi == 0 {
             return Err(PreviewAttachError::new(PreviewFailureStage::Helper, None));
         }
@@ -331,11 +329,10 @@ impl SourceDragImage {
         {
             return;
         }
-        // GetDpiForWindow follows the preview's actual monitor, not the source
-        // HWND's frozen/virtualized DPI. Cosmetic failure leaves old content
-        // and anchor intact, and the next callback retries the transition.
-        // SAFETY: Our per-monitor-aware window remains live for the drag.
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        // Dynamic DPI lookup follows the preview's actual monitor on Win10 1607+
+        // (with Win8.1/Win7 fallback). Cosmetic failure leaves old content and
+        // anchor intact, and the next callback retries the transition.
+        let dpi = dpi_for_window(self.hwnd);
         if dpi != 0 && dpi != state.dpi {
             let _ = self.rasterize(dpi, cursor, &mut state);
         }
@@ -403,11 +400,129 @@ impl Drop for BitmapDc {
     }
 }
 
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+const MDT_EFFECTIVE_DPI: i32 = 0;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    fn LoadLibraryExW(
+        lp_lib_file_name: *const u16,
+        h_file: *mut c_void,
+        dw_flags: u32,
+    ) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+}
+
+type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+type SetThreadDpiAwarenessContextFn =
+    unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> DPI_AWARENESS_CONTEXT;
+type GetDpiForMonitorFn = unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> HRESULT;
+
+struct DpiApi {
+    get_dpi_for_window: Option<GetDpiForWindowFn>,
+    set_thread_dpi_awareness_context: Option<SetThreadDpiAwarenessContextFn>,
+    get_dpi_for_monitor: Option<GetDpiForMonitorFn>,
+}
+
+fn load_system_module(name: PCWSTR) -> *mut c_void {
+    // SAFETY: `name` is a static, NUL-terminated UTF-16 Windows system DLL name.
+    let existing = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if !existing.is_null() {
+        return existing;
+    }
+    // SAFETY: `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts loading strictly to System32.
+    unsafe { LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
+fn resolve_proc(module: *mut c_void, symbol: &CStr) -> Option<*const c_void> {
+    if module.is_null() {
+        return None;
+    }
+    // SAFETY: `module` is a live system DLL HMODULE and `symbol` is a NUL-terminated ASCII name.
+    let proc = unsafe { GetProcAddress(module, symbol.as_ptr().cast::<u8>()) };
+    (!proc.is_null()).then_some(proc)
+}
+
+fn dpi_api() -> &'static DpiApi {
+    static API: OnceLock<DpiApi> = OnceLock::new();
+    API.get_or_init(|| {
+        let user32 = load_system_module(windows_core::w!("user32.dll"));
+        let get_dpi_for_window = resolve_proc(user32, c"GetDpiForWindow").map(|proc| {
+            // SAFETY: `user32.dll!GetDpiForWindow` has ABI `UINT WINAPI(HWND)`.
+            unsafe { std::mem::transmute::<*const c_void, GetDpiForWindowFn>(proc) }
+        });
+        let set_thread_dpi_awareness_context =
+            resolve_proc(user32, c"SetThreadDpiAwarenessContext").map(|proc| {
+                // SAFETY: `user32.dll!SetThreadDpiAwarenessContext` has ABI
+                // `DPI_AWARENESS_CONTEXT WINAPI(DPI_AWARENESS_CONTEXT)`.
+                unsafe {
+                    std::mem::transmute::<*const c_void, SetThreadDpiAwarenessContextFn>(proc)
+                }
+            });
+        let get_dpi_for_monitor = if get_dpi_for_window.is_none() {
+            let shcore = load_system_module(windows_core::w!("shcore.dll"));
+            resolve_proc(shcore, c"GetDpiForMonitor").map(|proc| {
+                // SAFETY: `shcore.dll!GetDpiForMonitor` has ABI
+                // `HRESULT WINAPI(HMONITOR, MONITOR_DPI_TYPE, UINT*, UINT*)`.
+                unsafe { std::mem::transmute::<*const c_void, GetDpiForMonitorFn>(proc) }
+            })
+        } else {
+            None
+        };
+        DpiApi {
+            get_dpi_for_window,
+            set_thread_dpi_awareness_context,
+            get_dpi_for_monitor,
+        }
+    })
+}
+
+/// Query effective DPI for `hwnd` using `GetDpiForWindow` (Windows 10 1607+),
+/// falling back to `GetDpiForMonitor` (Windows 8.1) and GDI `LOGPIXELSX` (Windows 7).
+fn dpi_for_window(hwnd: HWND) -> u32 {
+    let api = dpi_api();
+    if let Some(get_dpi_for_window) = api.get_dpi_for_window {
+        // SAFETY: Query our own live, per-monitor-aware window.
+        return unsafe { get_dpi_for_window(hwnd) };
+    }
+    if let Some(get_dpi_for_monitor) = api.get_dpi_for_monitor {
+        // SAFETY: `MonitorFromWindow` accepts any HWND and returns the nearest monitor.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if !monitor.0.is_null() {
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            // SAFETY: Valid monitor handle and writable out-pointers.
+            let hr =
+                unsafe { get_dpi_for_monitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+            if hr.is_ok() && dpi_x > 0 {
+                return dpi_x;
+            }
+        }
+    }
+    // SAFETY: Paired `GetDC`/`ReleaseDC` query on the live window (falls back to 96 DPI).
+    unsafe {
+        let dc = GetDC(Some(hwnd));
+        if !dc.0.is_null() {
+            let dpi = GetDeviceCaps(Some(dc), LOGPIXELSX);
+            let _ = ReleaseDC(Some(hwnd), dc);
+            if dpi > 0 {
+                return dpi as u32;
+            }
+        }
+    }
+    USER_DEFAULT_SCREEN_DPI
+}
+
 /// Scoped thread awareness; never changes the process/host default.
+/// Acts as a clean no-op on Windows 7 / 8.1 where `SetThreadDpiAwarenessContext` is absent.
 struct ThreadDpiContext(DPI_AWARENESS_CONTEXT);
 
 impl ThreadDpiContext {
     fn physical() -> std::result::Result<Self, PreviewAttachError> {
+        if dpi_api().set_thread_dpi_awareness_context.is_none() {
+            return Ok(Self(DPI_AWARENESS_CONTEXT::default()));
+        }
         let context = Self::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
         if context.0.0.is_null() {
             Err(PreviewAttachError::last(PreviewFailureStage::Helper))
@@ -417,18 +532,23 @@ impl ThreadDpiContext {
     }
 
     fn enter(context: DPI_AWARENESS_CONTEXT) -> Self {
+        let Some(set_ctx) = dpi_api().set_thread_dpi_awareness_context else {
+            return Self(DPI_AWARENESS_CONTEXT::default());
+        };
         // SAFETY: Thread-local state change, restored in `Drop`.
-        Self(unsafe { SetThreadDpiAwarenessContext(context) })
+        Self(unsafe { set_ctx(context) })
     }
 }
 
 impl Drop for ThreadDpiContext {
     fn drop(&mut self) {
-        // `-1` is the valid UNAWARE context; only NULL means the switch failed.
-        if !self.0.0.is_null() {
+        // `-1` is the valid UNAWARE context; only NULL means the switch failed or was a no-op.
+        if !self.0.0.is_null()
+            && let Some(set_ctx) = dpi_api().set_thread_dpi_awareness_context
+        {
             // SAFETY: Restores the context saved in `enter` on the same thread.
             unsafe {
-                SetThreadDpiAwarenessContext(self.0);
+                set_ctx(self.0);
             }
         }
     }
