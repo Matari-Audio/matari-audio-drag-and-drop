@@ -33,10 +33,10 @@ use windows::Win32::UI::Shell::{
     CFSTR_FILENAMEW, CFSTR_PREFERREDDROPEFFECT, DROPFILES, SHCreateStdEnumFmtEtc,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetPhysicalCursorPos, HWND_TOPMOST, IsWindow, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA, UPDATE_LAYERED_WINDOW_FLAGS,
-    USER_DEFAULT_SCREEN_DPI, UpdateLayeredWindow, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DestroyWindow, GA_ROOT, GetAncestor, GetPhysicalCursorPos, HWND_TOPMOST,
+    IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA,
+    UPDATE_LAYERED_WINDOW_FLAGS, USER_DEFAULT_SCREEN_DPI, UpdateLayeredWindow, WS_DISABLED,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::implement;
 use windows_core::{BOOL, HRESULT, IUnknown, PCWSTR, Ref, Result};
@@ -162,13 +162,33 @@ struct DragImageState {
     hotspot: [i32; 2],
 }
 
+fn resolve_preview_owner(owner: HWND) -> Option<HWND> {
+    if owner.0.is_null() {
+        return None;
+    }
+    // SAFETY: `IsWindow` safely validates any HWND value without dereferencing user state.
+    if !unsafe { IsWindow(Some(owner)) }.as_bool() {
+        return None;
+    }
+    // SAFETY: `owner` is a live window; `GetAncestor(_, GA_ROOT)` returns its top-level root
+    // window so the `WS_POPUP` drag preview stays z-ordered above detached DAW host wrappers
+    // (such as FL Studio's detached plugin frame).
+    let root = unsafe { GetAncestor(owner, GA_ROOT) };
+    if !root.0.is_null() && unsafe { IsWindow(Some(root)) }.as_bool() {
+        Some(root)
+    } else {
+        Some(owner)
+    }
+}
+
 impl SourceDragImage {
-    fn new(preview: &DragPreview, _owner: HWND) -> std::result::Result<Self, PreviewAttachError> {
+    fn new(preview: &DragPreview, owner: HWND) -> std::result::Result<Self, PreviewAttachError> {
         preview
             .validate()
             .map_err(|_| PreviewAttachError::new(PreviewFailureStage::Bitmap, None))?;
         let _dpi = ThreadDpiContext::physical()?;
         let cursor = physical_cursor()?;
+        let owner_window = resolve_preview_owner(owner);
         // A hidden one-pixel top-level on the cursor monitor lets Windows
         // supply actual effective DPI even in an unaware/system-aware host.
         // SAFETY: System STATIC class, no image-local WNDPROC, and scoped
@@ -187,7 +207,7 @@ impl SourceDragImage {
                 cursor.y,
                 1,
                 1,
-                None,
+                owner_window,
                 None,
                 None,
                 None,
@@ -227,10 +247,7 @@ impl SourceDragImage {
                 0,
                 0,
                 0,
-                SWP_NOSIZE
-                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                    | SWP_NOACTIVATE
-                    | SWP_SHOWWINDOW,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
         }
         .map_err(|error| {
@@ -336,6 +353,20 @@ impl SourceDragImage {
         if dpi != 0 && dpi != state.dpi {
             let _ = self.rasterize(dpi, cursor, &mut state);
         }
+        // Keep the layered drag preview above topmost host wrappers (e.g. FL Studio detached
+        // frames) during cursor movement without activating or altering size/position.
+        // SAFETY: Live owned layered window; z-order refresh only (`SWP_NOACTIVATE`).
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
     }
 }
 
