@@ -11,7 +11,7 @@ permissions: {}
 jobs:
   linux:
     name: Linux
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:
@@ -101,7 +101,7 @@ jobs:
 
   msrv:
     name: Rust 1.95 MSRV
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:
@@ -119,7 +119,7 @@ jobs:
 
   dependency-policy:
     name: Dependency policy
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:
@@ -135,7 +135,7 @@ jobs:
   conclusion:
     if: ${{ !cancelled() }}
     needs: [linux, windows, macos, msrv, dependency-policy]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_OSS_LINUX || 'ubuntu-24.04' }}
     permissions: {}
     steps:
       - run: jq --exit-status 'all(.result == "success" or .result == "skipped")' <<< '${{ toJson(needs) }}'
