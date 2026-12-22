@@ -174,6 +174,8 @@ fn resolve_preview_owner(owner: HWND) -> Option<HWND> {
     // window so the `WS_POPUP` drag preview stays z-ordered above detached DAW host wrappers
     // (such as FL Studio's detached plugin frame).
     let root = unsafe { GetAncestor(owner, GA_ROOT) };
+    // SAFETY: `IsWindow` safely validates any HWND value, including a root handle
+    // invalidated if the host destroyed the window after `GetAncestor`.
     if !root.0.is_null() && unsafe { IsWindow(Some(root)) }.as_bool() {
         Some(root)
     } else {
