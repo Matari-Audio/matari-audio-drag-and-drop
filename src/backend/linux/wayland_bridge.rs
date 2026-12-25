@@ -177,6 +177,9 @@ impl Initialization {
         match receiver.recv_timeout(timeout) {
             Ok(result) => result,
             Err(error) => {
+                // Drop the receiver before waking the worker so a cancelled worker always
+                // observes a disconnected channel rather than racing into a buffered send.
+                drop(receiver);
                 self.cancel();
                 Err(WaylandBridgeError::new(format!(
                     "Wayland drag initialization failed: {error}"
