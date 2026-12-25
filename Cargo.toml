@@ -53,7 +53,7 @@ raw-window-handle = "0.6"
 
 [target.'cfg(all(target_family = "unix", not(target_os = "macos")))'.dependencies]
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
-wayland-client = { version = "0.31", features = ["system"] }
+wayland-client = { version = "0.31", features = ["dlopen"] }
 x11rb = { version = "0.13", features = ["shape", "render"] }
 rustix = { version = "1", features = ["fs"] }
 
